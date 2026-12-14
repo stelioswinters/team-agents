@@ -183,6 +183,14 @@ async fn a_baseline_description_is_migrated_and_refreshes_an_existing_pull_reque
         .await;
     rig.stop().await.unwrap();
 
+    let baseline = "Baseline description preserved by startup migration";
+    let before_restart = rig.github.pulls();
+    assert_eq!(before_restart.len(), 1, "the baseline task already has an open PR");
+    assert!(
+        !before_restart[0].body.contains(baseline),
+        "the test text must not already be in the PR before migration"
+    );
+
     // Recreate the on-disk state of a home from before run-input migration: the task still has its legacy
     // description, but the one-time marker and any protected copy are absent.
     let marker = rig.home.root().join("records/.daemon-run-inputs-taken");
@@ -191,7 +199,6 @@ async fn a_baseline_description_is_migrated_and_refreshes_an_existing_pull_reque
     if protected.exists() {
         std::fs::remove_file(&protected).unwrap();
     }
-    let baseline = "Baseline description preserved by startup migration";
     std::fs::write(rig.home.task_dir(&tasks[0]).join("description.md"), baseline).unwrap();
     std::fs::remove_file(marker).unwrap();
 
@@ -209,6 +216,7 @@ async fn a_baseline_description_is_migrated_and_refreshes_an_existing_pull_reque
     .expect("the existing pull request was not refreshed with the baseline description");
     rig.stop().await.unwrap();
     assert_eq!(std::fs::read_to_string(protected).unwrap(), baseline);
+    assert_eq!(rig.github.pulls().len(), 1, "migration refreshes the existing PR instead of opening another");
 }
 
 #[tokio::test]
