@@ -109,3 +109,130 @@ async fn an_empty_item_description_does_not_publish_the_legacy_file() {
     assert!(body.contains("The lead supplied no description."), "{body}");
     assert!(!body.contains("Old contribution"), "{body}");
 }
+
+#[tokio::test]
+async fn a_live_run_rewriting_its_description_reaches_no_publication() {
+    let daemon = crate::daemon::owner::fixture::Daemon::new(&crate::fixtures::solo_state(), None);
+    let (owner, _sinks) = daemon.bare_owner().await;
+    let records = daemon.home.records_dir(&crate::fixtures::task(1));
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join("description.md"), "taken at the last run end").unwrap();
+    let live = daemon.home.task_dir(&crate::fixtures::task(1));
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("description.md"), "rewritten by the live run").unwrap();
+    let text = owner
+        .lead_description_of(&crate::fixtures::task(1), None)
+        .await
+        .unwrap();
+    assert!(text.contains("taken at the last run end"), "{text}");
+    assert!(!text.contains("rewritten by the live run"), "{text}");
+}
+
+#[tokio::test]
+async fn an_unreadable_description_without_a_copy_is_reported_by_publication() {
+    let daemon = crate::daemon::owner::fixture::Daemon::new(&crate::fixtures::solo_state(), None);
+    let (owner, _sinks) = daemon.bare_owner().await;
+    let live = daemon.home.task_dir(&crate::fixtures::task(1));
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("description.md"), [0xff_u8, 0xfe]).unwrap();
+    let error = owner
+        .lead_description_of(&crate::fixtures::task(1), None)
+        .await
+        .expect_err("a refused description is reported, not published as empty");
+    assert!(matches!(
+        error,
+        crate::daemon::owner::rounds::PublishError::Description { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_baseline_description_taken_at_startup_is_the_one_publication_reads() {
+    let daemon = crate::daemon::owner::fixture::Daemon::new(&crate::fixtures::solo_state(), None);
+    let live = daemon.home.task_dir(&crate::fixtures::task(1));
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("description.md"), "baseline run text").unwrap();
+    {
+        let store = agent_runtime::store::StateStore::open(daemon.home.clone())
+            .await
+            .unwrap();
+        store.migrate_records().await.unwrap();
+    }
+    let (owner, _sinks) = daemon.bare_owner().await;
+    let text = owner
+        .lead_description_of(&crate::fixtures::task(1), None)
+        .await
+        .unwrap();
+    assert!(text.contains("baseline run text"), "{text}");
+}
+
+#[tokio::test]
+async fn a_baseline_description_is_migrated_and_refreshes_an_existing_pull_request() {
+    let mut rig = Rig::new(
+        &[
+            normal("claude-1", "work"),
+            investigator("inv-r1", "sleep"),
+            investigator("inv-r2", "sleep"),
+        ],
+        3,
+        false,
+    )
+    .await;
+    rig.start().await;
+    let (_, tasks) = rig.run(&["claude-1"], ONE, MergeMode::Autopilot, None).await;
+    rig.item_where("1.1", "in review", |phase| matches!(phase, ItemPhase::InReview { .. }))
+        .await;
+    rig.stop().await.unwrap();
+
+    let baseline = "Baseline description preserved by startup migration";
+    let before_restart = rig.github.pulls();
+    assert_eq!(before_restart.len(), 1, "the baseline task already has an open PR");
+    assert!(
+        !before_restart[0].body.contains(baseline),
+        "the test text must not already be in the PR before migration"
+    );
+
+    // Recreate the on-disk state of a home from before run-input migration: the task still has its legacy
+    // description, but the one-time marker and any protected copy are absent.
+    let marker = rig.home.root().join("records/.daemon-run-inputs-taken");
+    assert!(marker.is_file(), "the first daemon start must have completed migration");
+    let protected = rig.home.records_dir(&tasks[0]).join("description.md");
+    if protected.exists() {
+        std::fs::remove_file(&protected).unwrap();
+    }
+    std::fs::write(rig.home.task_dir(&tasks[0]).join("description.md"), baseline).unwrap();
+    std::fs::remove_file(marker).unwrap();
+
+    // The restarted daemon must intake the old task-directory file before refreshing the already-open PR.
+    rig.start().await;
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if rig.github.pulls().iter().any(|pull| pull.body.contains(baseline)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the existing pull request was not refreshed with the baseline description");
+    rig.stop().await.unwrap();
+    assert_eq!(std::fs::read_to_string(protected).unwrap(), baseline);
+    assert_eq!(rig.github.pulls().len(), 1, "migration refreshes the existing PR instead of opening another");
+}
+
+#[tokio::test]
+async fn a_symlinked_description_without_a_copy_is_reported_by_publication() {
+    let daemon = crate::daemon::owner::fixture::Daemon::new(&crate::fixtures::solo_state(), None);
+    let (owner, _sinks) = daemon.bare_owner().await;
+    let live = daemon.home.task_dir(&crate::fixtures::task(1));
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("elsewhere.md"), "readable target").unwrap();
+    std::os::unix::fs::symlink(live.join("elsewhere.md"), live.join("description.md")).unwrap();
+    let error = owner
+        .lead_description_of(&crate::fixtures::task(1), None)
+        .await
+        .expect_err("a symbolic link is refused, so the PR is not published with an empty description");
+    assert!(matches!(
+        error,
+        crate::daemon::owner::rounds::PublishError::Description { .. }
+    ));
+}
